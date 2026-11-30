@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<!--
+  Bulle Trade Terminal
+  Author: Hassan Wardere
+  A Bloomberg-style terminal for international shipping trade, built on free data:
+  live AIS vessel positions (AISStream.io free tier), OpenStreetMap/OpenSeaMap charts,
+  and delayed public price feeds (Stooq). Free AIS is coastal-weighted; mid-ocean gaps
+  are expected. Not for navigation. Free data tiers prohibit commercial redistribution.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Bulle Trade Terminal — Shipping &amp; Trade Intelligence</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+  :root{
+    --bg:#0a0e14; --panel:#11161f; --panel2:#0d1117; --line:#232a35;
+    --txt:#d6deeb; --muted:#7a8699; --amber:#f5a623; --green:#3fb950;
+    --red:#f85149; --blue:#58a6ff; --cyan:#39c5cf;
+  }
+  *{box-sizing:border-box}
+  html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font:13px/1.45 "SF Mono",ui-monospace,Menlo,Consolas,monospace;}
+  header{display:flex;align-items:center;gap:14px;padding:8px 14px;
+    background:var(--panel2);border-bottom:2px solid var(--amber);flex-wrap:wrap}
+  .logo{font-size:17px;font-weight:700;letter-spacing:1px;color:var(--amber)}
+  .logo span{color:var(--txt)}
+  .tag{color:var(--muted);font-size:11px;letter-spacing:.5px}
+  .clock{margin-left:auto;color:var(--cyan);font-size:12px}
+  .status{font-size:11px;padding:2px 8px;border:1px solid var(--line);border-radius:3px}
+  .status.on{color:var(--green);border-color:var(--green)}
+  .status.off{color:var(--muted)}
+  main{display:grid;grid-template-columns:300px 1fr 300px;gap:1px;background:var(--line);
+    height:calc(100% - 45px)}
+  section{background:var(--panel);overflow:auto;padding:10px}
+  h2{font-size:11px;letter-spacing:1.5px;color:var(--amber);margin:2px 0 8px;
+    border-bottom:1px solid var(--line);padding-bottom:4px}
+  #map{height:100%;min-height:420px;background:#000}
+  .leaflet-container{background:#06121f}
+  table{width:100%;border-collapse:collapse;font-size:12px}
+  th{color:var(--muted);text-align:left;font-weight:400;padding:2px 4px}
+  td{padding:2px 4px;border-top:1px solid var(--panel2)}
+  td.num,th.num{text-align:right}
+  .up{color:var(--green)} .down{color:var(--red)}
+  input,button,select{background:var(--panel2);color:var(--txt);
+    border:1px solid var(--line);padding:5px 7px;font:inherit;font-size:12px;border-radius:3px}
+  button{cursor:pointer;color:var(--amber);border-color:var(--amber)}
+  button:hover{background:#1a2230}
+  .row{display:flex;gap:6px;margin-bottom:8px}
+  .row input{flex:1;min-width:0}
+  .vessel{padding:5px 6px;border-top:1px solid var(--panel2);cursor:pointer}
+  .vessel:hover{background:#161d29}
+  .vessel b{color:var(--txt)} .vessel .m{color:var(--muted);font-size:11px}
+  .port{padding:5px 6px;border-top:1px solid var(--panel2);cursor:pointer}
+  .port:hover{background:#161d29}
+  .port .n{color:var(--muted);font-size:11px}
+  .note{color:var(--muted);font-size:11px;margin-top:8px}
+  .kv{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;font-size:12px}
+  .kv dt{color:var(--muted)} .kv dd{margin:0;text-align:right}
+  footer{padding:6px 14px;background:var(--panel2);color:var(--muted);font-size:11px;
+    border-top:1px solid var(--line)}
+  @media (max-width:1000px){ main{grid-template-columns:1fr; height:auto}
+    section{max-height:none} #map{height:60vh} }
+</style>
+</head>
+<body>
+<header>
+  <div class="logo">BULLE <span>TRADE TERMINAL</span></div>
+  <div class="tag">SHIPPING &middot; FREIGHT &middot; COMMODITIES</div>
+  <div id="connStatus" class="status off">AIS: NOT CONNECTED</div>
+  <div class="clock" id="clock">--:--:-- UTC</div>
+</header>
+
+<main>
+  <!-- LEFT: prices -->
+  <section>
+    <h2>MARKETS — DELAYED (FREE FEED)</h2>
+    <table id="prices">
+      <thead><tr><th>Instrument</th><th class="num">Last</th><th class="num">Chg</th></tr></thead>
+      <tbody><tr><td colspan="3" class="note">Loading…</td></tr></tbody>
+    </table>
+    <p class="note">Source: Stooq public quotes (delayed). Baltic Dry Index is the
+      benchmark for dry-bulk freight (sugar, grain, ore).</p>
+
+    <h2 style="margin-top:16px">PORT WATCH</h2>
+    <div id="ports"></div>
+    <p class="note">Anchored/moored counts are estimated live from the AIS feed once
+      connected — ships waiting outside a port are the congestion signal.</p>
+  </section>
+
+  <!-- CENTER: map -->
+  <section style="padding:0">
+    <div id="map"></div>
+  </section>
+
+  <!-- RIGHT: AIS + vessel detail -->
+  <section>
+    <h2>LIVE AIS — FREE TIER</h2>
+    <div class="row">
+      <input id="apiKey" type="password" placeholder="AISStream API key (free)"/>
+      <button id="connectBtn">Connect</button>
+    </div>
+    <p class="note">Get a free key at <b>aisstream.io</b> (sign in with GitHub, no card).
+      The key is stored only in this browser. Vessels appear as the feed streams in —
+      free AIS is coastal-weighted, so open-ocean coverage has gaps.</p>
+
+    <h2 style="margin-top:14px">VESSEL DETAIL</h2>
+    <dl class="kv" id="detail"><dt>—</dt><dd>Click a vessel</dd></dl>
+
+    <h2 style="margin-top:14px">VESSELS IN VIEW (<span id="vcount">0</span>)</h2>
+    <div id="vessels"></div>
+  </section>
+</main>
+
+<footer>
+  Bulle Trade Terminal v0.1 — prototype built on free data sources (AISStream.io, OpenStreetMap,
+  OpenSeaMap, Stooq). Positions may be delayed or incomplete. Not for navigation.
+  Free data tiers prohibit commercial redistribution.
+</footer>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+/* ---------- clock ---------- */
+setInterval(()=>{ document.getElementById('clock').textContent =
+  new Date().toISOString().slice(11,19)+' UTC'; }, 1000);
+
+/* ---------- map ---------- */
+const map = L.map('map',{worldCopyJump:true}).setView([15,-20], 3);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+  {attribution:'© OpenStreetMap', maxZoom:18}).addTo(map);
+L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png',
+  {attribution:'© OpenSeaMap', maxZoom:18, opacity:.9}).addTo(map);
+
+/* ---------- ports ---------- */
+const PORTS = [
+  {name:'Santos',        country:'Brazil',    lat:-23.98, lon:-46.30},
+  {name:'Lagos (Apapa)', country:'Nigeria',   lat:  6.43, lon:  3.40},
+  {name:'Mombasa',       country:'Kenya',     lat: -4.06, lon: 39.67},
+  {name:'Mogadishu',     country:'Somalia',   lat:  2.03, lon: 45.34},
+  {name:'Djibouti',      country:'Djibouti',  lat: 11.60, lon: 43.13},
+  {name:'Rotterdam',     country:'Netherlands',lat: 51.95, lon:  4.14},
+  {name:'Singapore',     country:'Singapore', lat:  1.26, lon:103.82},
+  {name:'Seattle/Tacoma',country:'USA',       lat: 47.45, lon:-122.42},
+];
+const portCounts = {};
+const portsEl = document.getElementById('ports');
+function renderPorts(){
+  portsEl.innerHTML = PORTS.map((p,i)=>{
+    const c = portCounts[p.name];
+    return `<div class="port" data-i="${i}"><b>${p.name}</b>
+      <span class="n">${p.country}</span><br>
+      <span class="n">${c===undefined ? 'waiting for AIS feed' :
+        c+' vessel(s) anchored / moored nearby'}</span></div>`;
+  }).join('');
+  portsEl.querySelectorAll('.port').forEach(el=> el.onclick = ()=>{
+    const p = PORTS[+el.dataset.i]; map.setView([p.lat,p.lon], 9); });
+}
+PORTS.forEach(p=> L.circleMarker([p.lat,p.lon],{radius:5,color:'#f5a623'})
+  .addTo(map).bindTooltip(p.name+', '+p.country));
+renderPorts();
+
+/* ---------- prices (Stooq free quotes, delayed) ---------- */
+const INSTRUMENTS = [
+  {sym:'^BDIY', label:'Baltic Dry Index'},
+  {sym:'SB.F',  label:'Sugar No.11 (¢/lb)'},
+  {sym:'CL.F',  label:'Crude Oil WTI ($)'},
+  {sym:'BZ.F',  label:'Brent Crude ($)'},
+  {sym:'NG.F',  label:'Natural Gas ($)'},
+  {sym:'ZW.F',  label:'Wheat (¢/bu)'},
+  {sym:'ZC.F',  label:'Corn (¢/bu)'},
+  {sym:'HG.F',  label:'Copper ($/lb)'},
+];
+async function loadPrices(){
+  const q = INSTRUMENTS.map(i=>i.sym.toLowerCase()).join(',');
+  const tb = document.querySelector('#prices tbody');
+  try{
+    const r = await fetch('https://stooq.com/q/l/?s='+q+'&f=sd2t2ohlcv&h&e=csv');
+    const txt = await r.text();
+    const rows = txt.trim().split('\n').slice(1).map(l=>l.split(','));
+    tb.innerHTML = INSTRUMENTS.map((inst,i)=>{
+      const row = rows[i]; if(!row || row[4]==='N/D')
+        return `<tr><td>${inst.label}</td><td class="num" colspan="2">n/a</td></tr>`;
+      const open = parseFloat(row[3]), close = parseFloat(row[6]);
+      const chg = open ? ((close-open)/open*100) : 0;
+      const cls = chg>=0 ? 'up':'down';
+      return `<tr><td>${inst.label}</td><td class="num">${close.toFixed(2)}</td>
+        <td class="num ${cls}">${chg>=0?'+':''}${chg.toFixed(2)}%</td></tr>`;
+    }).join('');
+  }catch(e){
+    tb.innerHTML = '<tr><td colspan="3" class="note">Price feed unavailable in this browser session.</td></tr>';
+  }
+}
+loadPrices(); setInterval(loadPrices, 5*60*1000);
+
+/* ---------- live AIS (AISStream free tier) ---------- */
+const vessels = new Map();       // mmsi -> {marker, data}
+const statics = new Map();       // mmsi -> ship static data
+let ws = null;
+const shipIcon = L.divIcon({className:'', iconSize:[10,10],
+  html:'<div style="width:8px;height:8px;background:#39c5cf;border:1px solid #04222a;transform:rotate(45deg)"></div>'});
+
+function haversineKm(a,b,c,d){ const R=6371, t=x=>x*Math.PI/180;
+  const h=Math.sin(t(c-a)/2)**2 + Math.cos(t(a))*Math.cos(t(c))*Math.sin(t(d-b)/2)**2;
+  return 2*R*Math.asin(Math.sqrt(h)); }
+
+function showDetail(mmsi){
+  const v = vessels.get(mmsi), s = statics.get(mmsi) || {};
+  const d = v ? v.data : {};
+  const rows = [
+    ['Name', s.ShipName || d.ShipName || '—'],
+    ['MMSI', mmsi],
+    ['IMO', s.ImoNumber || '—'],
+    ['Type', s.Type || '—'],
+    ['Destination', (s.Destination||'—')],
+    ['ETA (UTC)', s.Eta ? [s.Eta.Month,s.Eta.Day,s.Eta.Hour,s.Eta.Minute].join('/') : '—'],
+    ['Speed (kn)', d.Sog ?? '—'],
+    ['Course (°)', d.Cog ?? '—'],
+    ['Nav status', d.NavigationalStatus ?? '—'],
+    ['Lat / Lon', (d.Latitude??'—')+' / '+(d.Longitude??'—')],
+  ];
+  document.getElementById('detail').innerHTML =
+    rows.map(r=>`<dt>${r[0]}</dt><dd>${r[1]}</dd>`).join('');
+}
+
+function renderVesselList(){
+  const el = document.getElementById('vessels');
+  document.getElementById('vcount').textContent = vessels.size;
+  el.innerHTML = [...vessels.entries()].slice(0,60).map(([mmsi,v])=>{
+    const s = statics.get(mmsi) || {};
+    return `<div class="vessel" data-m="${mmsi}"><b>${s.ShipName||'Unknown vessel'}</b><br>
+      <span class="m">MMSI ${mmsi} · ${v.data.Sog ?? '—'} kn · dest ${s.Destination||'—'}</span></div>`;
+  }).join('');
+  el.querySelectorAll('.vessel').forEach(n=> n.onclick = ()=>{
+    const m = n.dataset.m, v = vessels.get(m);
+    if(v){ map.setView([v.data.Latitude, v.data.Longitude], 9); showDetail(m); } });
+}
+
+function recountPorts(){
+  PORTS.forEach(p=> portCounts[p.name] = 0);
+  vessels.forEach(v=>{
+    const st = v.data.NavigationalStatus;
+    if(st===1 || st===5){ // at anchor / moored
+      PORTS.forEach(p=>{ if(haversineKm(p.lat,p.lon,v.data.Latitude,v.data.Longitude) < 40)
+        portCounts[p.name]++; });
+    }
+  });
+  renderPorts();
+}
+
+function connect(){
+  const key = document.getElementById('apiKey').value.trim();
+  if(!key){ alert('Paste your free AISStream API key first (aisstream.io).'); return; }
+  localStorage.setItem('aisstream_key', key);
+  if(ws) ws.close();
+  ws = new WebSocket('wss://stream.aisstream.io/v0/stream');
+  const status = document.getElementById('connStatus');
+  ws.onopen = ()=>{
+    ws.send(JSON.stringify({ APIKey:key,
+      BoundingBoxes:[[[-60,-180],[70,180]]],
+      FilterMessageTypes:['PositionReport','ShipStaticData'] }));
+    status.textContent = 'AIS: CONNECTED (FREE TIER)'; status.className='status on';
+  };
+  ws.onclose = ()=>{ status.textContent='AIS: DISCONNECTED'; status.className='status off'; };
+  ws.onerror = ()=>{ status.textContent='AIS: ERROR — CHECK KEY'; status.className='status off'; };
+  let n = 0;
+  ws.onmessage = ev=>{
+    let msg; try{ msg = JSON.parse(ev.data); }catch(e){ return; }
+    const mmsi = msg.MetaData && msg.MetaData.MMSI; if(!mmsi) return;
+    if(msg.MessageType === 'ShipStaticData'){
+      statics.set(mmsi, msg.Message.ShipStaticData); return;
+    }
+    if(msg.MessageType !== 'PositionReport') return;
+    const pr = msg.Message.PositionReport;
+    if(pr.Latitude === 0 && pr.Longitude === 0) return;
+    let v = vessels.get(mmsi);
+    if(!v){ v = {marker: L.marker([pr.Latitude, pr.Longitude], {icon: shipIcon})
+      .addTo(map).on('click', ()=>showDetail(mmsi)), data: pr};
+      vessels.set(mmsi, v); }
+    else { v.marker.setLatLng([pr.Latitude, pr.Longitude]); v.data = pr; }
+    if(++n % 25 === 0){ renderVesselList(); recountPorts(); }
+  };
+}
+document.getElementById('connectBtn').onclick = connect;
+const saved = localStorage.getItem('aisstream_key');
+if(saved){ document.getElementById('apiKey').value = saved; }
+</script>
+</body>
+</html>
